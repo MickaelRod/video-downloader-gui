@@ -4,7 +4,8 @@
 //     (un seul rappel par etat et par session ; .claude/status-ignore = prefixes de chemins a ne pas signaler) ;
 //  2. un rappel de point d'etape quand la session dure depuis 3 h (puis 6 h, 9 h...).
 //     Un hook ne voit pas la duree de la session : on la reconstitue depuis le premier evenement Stop. Si plus de
-//     90 minutes s'ecoulent sans activite, le compteur repart de zero (session laissee ouverte la nuit).
+//     90 minutes s'ecoulent entre la fin d'un tour et le message suivant de l'utilisateur (lu dans le transcript),
+//     le compteur repart de zero (session laissee ouverte la nuit). Un tour long ne compte pas comme inactivite.
 // Ne bloque jamais, ne relance jamais Claude.
 const fs = require('fs');
 const os = require('os');
@@ -24,6 +25,38 @@ try {
   const sid = String(input.session_id || 'sans-session').replace(/[^\w-]/g, '');
   const key = `${sid}-${Buffer.from(projectDir).toString('hex').slice(-16)}`;
 
+  // Heure du dernier vrai message de l'utilisateur (debut du tour qui se termine), lue dans la fin du transcript.
+  // L'inactivite se mesure entre le Stop precedent et ce message, pas jusqu'a la fin du tour : un tour de plus de
+  // 90 min (tache autonome) ne remet donc pas le compteur a zero.
+  // Renvoie un horodatage, -Infinity si le tour a commence avant la fin lue (tour tres long), null si illisible.
+  const turnStart = () => {
+    const tp = input.transcript_path;
+    if (!tp) return null;
+    let text;
+    try {
+      const fd = fs.openSync(tp, 'r');
+      try {
+        const size = fs.fstatSync(fd).size;
+        const len = Math.min(size, 4 * 1024 * 1024);
+        const buf = Buffer.alloc(len);
+        fs.readSync(fd, buf, 0, len, size - len);
+        text = buf.toString('utf8');
+      } finally { fs.closeSync(fd); }
+    } catch (e) { return null; }
+    const lines = text.split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (!lines[i].includes('"user"')) continue;
+      let e;
+      try { e = JSON.parse(lines[i]); } catch (err) { continue; } // premiere ligne tronquee
+      if (e.type !== 'user' || e.isMeta || e.isSidechain || !e.timestamp) continue;
+      const c = e.message && e.message.content;
+      if (Array.isArray(c) && c.some((x) => x && x.type === 'tool_result')) continue;
+      const t = Date.parse(e.timestamp);
+      if (!Number.isNaN(t)) return t;
+    }
+    return -Infinity;
+  };
+
   // --- 1. Duree de la session
   const timeReminder = () => {
     const now = Number(process.env.CLAUDE_STOP_NOW) || Date.now();
@@ -31,7 +64,9 @@ try {
     let st = { start: now, last: now, n: 0 };
     try {
       const s = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (now - s.last <= IDLE_RESET_MS) st = s;
+      const ts = turnStart();
+      const resumedAt = ts === null ? now : Math.min(now, ts);
+      if (resumedAt - s.last <= IDLE_RESET_MS) st = s;
     } catch (e) { /* premier evenement de la session */ }
     st.last = now;
     const n = Math.floor((now - st.start) / THRESHOLD_MS);
@@ -47,7 +82,11 @@ try {
 
   // --- 2. Travail non sauvegarde
   const gitReminder = () => {
-    const git = (args) => spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 8000 });
+    // stdout vaut null si git ne demarre pas (absent du PATH) : on le ramene a '' pour ne pas planter.
+    const git = (args) => {
+      const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 8000 });
+      return { status: r.status, stdout: r.stdout || '' };
+    };
     if (git(['rev-parse', '--is-inside-work-tree']).stdout.trim() !== 'true') return '';
 
     let ignore = [];
@@ -87,7 +126,9 @@ try {
     return 'Rappel : ' + parts.join(', ') + '.';
   };
 
-  const messages = [gitReminder(), timeReminder()].filter(Boolean);
+  // Chaque rappel est isole : une erreur dans l'un ne supprime pas l'autre.
+  const safe = (fn) => { try { return fn(); } catch (e) { return ''; } };
+  const messages = [safe(gitReminder), safe(timeReminder)].filter(Boolean);
   if (messages.length) process.stdout.write(JSON.stringify({ systemMessage: messages.join(' ') }));
 } catch (e) {
   process.exit(0); // jamais bloquant
