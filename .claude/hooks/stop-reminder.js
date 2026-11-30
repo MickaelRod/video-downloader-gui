@@ -6,6 +6,8 @@
 //     Un hook ne voit pas la duree de la session : on la reconstitue depuis le premier evenement Stop. Si plus de
 //     90 minutes s'ecoulent entre la fin d'un tour et le message suivant de l'utilisateur (lu dans le transcript),
 //     le compteur repart de zero (session laissee ouverte la nuit). Un tour long ne compte pas comme inactivite.
+//     Pas de rappel sans session_id. Fichiers d'etat dans le dossier temporaire, purges apres 7 jours.
+//     Tests : CLAUDE_STOP_TEST=1 et CLAUDE_STOP_NOW=<horodatage ms> simulent l'horloge.
 // Ne bloque jamais, ne relance jamais Claude.
 const fs = require('fs');
 const os = require('os');
@@ -14,6 +16,7 @@ const { spawnSync } = require('child_process');
 
 const THRESHOLD_MS = 3 * 3600 * 1000; // point d'etape toutes les 3 h
 const IDLE_RESET_MS = 90 * 60 * 1000; // inactivite qui remet le compteur a zero
+const PURGE_AFTER_MS = 7 * 24 * 3600 * 1000; // age des fichiers d'etat temporaires supprimes
 
 try {
   let input = {};
@@ -57,9 +60,28 @@ try {
     return -Infinity;
   };
 
+  // Fichiers d'etat des sessions passees (claude-time-*, claude-stop-*) : supprimes au bout de 7 jours.
+  // Lance seulement au premier Stop d'une session, pour ne pas parcourir le dossier temporaire a chaque tour.
+  const purgeOldState = () => {
+    const dir = os.tmpdir();
+    const limit = Date.now() - PURGE_AFTER_MS;
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (e) { return; }
+    for (const name of names) {
+      if (!/^claude-(time|stop)-[\w-]+\.(json|txt)$/.test(name)) continue;
+      const f = path.join(dir, name);
+      try { if (fs.statSync(f).mtimeMs < limit) fs.unlinkSync(f); } catch (e) { /* deja supprime ou verrouille */ }
+    }
+  };
+
   // --- 1. Duree de la session
   const timeReminder = () => {
-    const now = Number(process.env.CLAUDE_STOP_NOW) || Date.now();
+    // Sans identifiant de session, toutes les sessions du projet partageraient le meme compteur : pas de rappel.
+    if (!input.session_id) return '';
+    // Horloge simulee pour les tests seulement, et seulement si CLAUDE_STOP_TEST=1 (une variable oubliee seule
+    // ne fige pas le compteur).
+    const fake = process.env.CLAUDE_STOP_TEST === '1' ? Number(process.env.CLAUDE_STOP_NOW) : 0;
+    const now = fake || Date.now();
     const file = path.join(os.tmpdir(), `claude-time-${key}.json`);
     let st = { start: now, last: now, n: 0 };
     try {
@@ -67,7 +89,7 @@ try {
       const ts = turnStart();
       const resumedAt = ts === null ? now : Math.min(now, ts);
       if (resumedAt - s.last <= IDLE_RESET_MS) st = s;
-    } catch (e) { /* premier evenement de la session */ }
+    } catch (e) { purgeOldState(); /* premier evenement de la session */ }
     st.last = now;
     const n = Math.floor((now - st.start) / THRESHOLD_MS);
     let msg = '';
