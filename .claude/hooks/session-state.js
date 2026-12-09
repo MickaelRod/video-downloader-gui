@@ -5,6 +5,12 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
+// Sous Windows, un nom nu ("git") est d'abord cherche dans le dossier courant : un git.exe pose la serait lance.
+// On prend git.exe dans un dossier absolu du PATH ; introuvable = git absent.
+const gitBin = process.platform !== 'win32' ? 'git' : (process.env.PATH || '').split(path.delimiter)
+  .map((d) => d.replace(/"/g, '').trim()).filter((d) => path.isAbsolute(d))
+  .map((d) => path.join(d, 'git.exe')).find((f) => fs.existsSync(f)) || null;
+
 const emit = (text) => {
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text },
@@ -16,9 +22,10 @@ try {
   let input = {};
   try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch (e) { /* stdin vide */ }
   const projectDir = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
-  const cwd = input.cwd || projectDir;
-
-  const git = (args, timeout) => spawnSync('git', args, { cwd, encoding: 'utf8', timeout: timeout || 5000 });
+  // Git tourne dans le dossier du projet, pas dans le dossier courant de Claude (qui peut etre une archive extraite),
+  // avec core.fsmonitor=false : une config de depot piegee ne lance pas de commande a chaque status.
+  if (!gitBin) process.exit(0);
+  const git = (args, timeout) => spawnSync(gitBin, ['-c', 'core.fsmonitor=false', ...args], { cwd: projectDir, encoding: 'utf8', timeout: timeout || 5000 });
   if (git(['rev-parse', '--is-inside-work-tree']).stdout.trim() !== 'true') process.exit(0);
 
   // Session cloud : l'identite Git par defaut est "Claude", ce qui fait apparaitre Claude comme contributeur.
@@ -56,7 +63,7 @@ try {
 
   const lines = git(['status', '--porcelain']).stdout.split('\n').filter(Boolean);
   // Git sous Windows (autocrlf) marque parfois "modifie" un fichier au contenu identique : on confirme par un vrai diff.
-  const reallyChanged = (l) => { const f = l.slice(3).replace(/^.* -> /, '').replace(/^"|"$/g, '').trim(); return git(['diff', '--quiet', '--', f]).status !== 0 || git(['diff', '--cached', '--quiet', '--', f]).status !== 0; };
+  const reallyChanged = (l) => { const f = l.slice(3).replace(/^.* -> /, '').replace(/^"|"$/g, '').trim(); return git(['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--', f]).status !== 0 || git(['diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv', '--', f]).status !== 0; };
   const tracked = lines.filter((l) => !l.startsWith('??')).filter(reallyChanged);
   const untracked = lines.filter((l) => l.startsWith('??'));
   const names = (arr) => arr.slice(0, 5).map((l) => l.slice(3).trim()).join(', ') + (arr.length > 5 ? `, +${arr.length - 5}` : '');

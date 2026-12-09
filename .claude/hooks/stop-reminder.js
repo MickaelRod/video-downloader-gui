@@ -19,13 +19,19 @@ const THRESHOLD_MS = 3 * 3600 * 1000; // point d'etape toutes les 3 h
 const IDLE_RESET_MS = 90 * 60 * 1000; // inactivite qui remet le compteur a zero
 const PURGE_AFTER_MS = 7 * 24 * 3600 * 1000; // age des fichiers d'etat temporaires supprimes
 
+// Sous Windows, un nom nu ("git") est d'abord cherche dans le dossier courant : un git.exe pose la serait lance.
+// On prend git.exe dans un dossier absolu du PATH ; introuvable = git absent.
+const gitBin = process.platform !== 'win32' ? 'git' : (process.env.PATH || '').split(path.delimiter)
+  .map((d) => d.replace(/"/g, '').trim()).filter((d) => path.isAbsolute(d))
+  .map((d) => path.join(d, 'git.exe')).find((f) => fs.existsSync(f)) || null;
+
 try {
   let input = {};
   try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch (e) { process.exit(0); }
   if (input.stop_hook_active) process.exit(0);
 
+  // Git tourne dans le dossier du projet, pas dans le dossier courant de Claude (qui peut etre une archive extraite).
   const projectDir = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
-  const cwd = input.cwd || projectDir;
   const sid = String(input.session_id || 'sans-session').replace(/[^\w-]/g, '');
   const key = `${sid}-${Buffer.from(projectDir).toString('hex').slice(-16)}`;
 
@@ -110,7 +116,9 @@ try {
   const gitReminder = () => {
     // stdout vaut null si git ne demarre pas (absent du PATH) : on le ramene a '' pour ne pas planter.
     const git = (args) => {
-      const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 8000 });
+      if (!gitBin) return { status: null, stdout: '' };
+      // core.fsmonitor=false : une config de depot piegee ne lance pas de commande a chaque status.
+      const r = spawnSync(gitBin, ['-c', 'core.fsmonitor=false', ...args], { cwd: projectDir, encoding: 'utf8', timeout: 8000 });
       return { status: r.status, stdout: r.stdout || '' };
     };
     if (git(['rev-parse', '--is-inside-work-tree']).stdout.trim() !== 'true') return '';
@@ -132,7 +140,9 @@ try {
     }
     lines = lines.filter((x) => !ignore.some((p) => x.file.startsWith(p)));
     // Git sous Windows (autocrlf) marque parfois "modifie" un fichier au contenu identique : on confirme par un vrai diff.
-    const reallyChanged = (f) => git(['diff', '--quiet', '--', f]).status !== 0 || git(['diff', '--cached', '--quiet', '--', f]).status !== 0;
+    // --no-ext-diff --no-textconv : aucun programme de diff externe defini par la config du depot.
+    const diffQuiet = (cached, f) => git(['diff', ...(cached ? ['--cached'] : []), '--quiet', '--no-ext-diff', '--no-textconv', '--', f]).status !== 0;
+    const reallyChanged = (f) => diffQuiet(false, f) || diffQuiet(true, f);
     const modified = lines.filter((x) => !x.untracked).map((x) => x.file).filter(reallyChanged);
     const untracked = lines.filter((x) => x.untracked).map((x) => x.file);
 

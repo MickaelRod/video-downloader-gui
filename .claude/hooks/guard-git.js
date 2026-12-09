@@ -5,7 +5,13 @@
 // En cas d'erreur interne du hook : demande confirmation (jamais de passage silencieux).
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
+
+// Sous Windows, un nom nu ("git") est d'abord cherche dans le dossier courant : un git.exe pose la serait lance.
+// On prend git.exe dans un dossier absolu du PATH ; introuvable = branche inconnue (traitee comme main).
+const gitBin = process.platform !== 'win32' ? 'git' : (process.env.PATH || '').split(path.delimiter)
+  .map((d) => d.replace(/"/g, '').trim()).filter((d) => path.isAbsolute(d))
+  .map((d) => path.join(d, 'git.exe')).find((f) => fs.existsSync(f)) || null;
 
 const decide = (decision, reason) => {
   process.stdout.write(JSON.stringify({
@@ -58,7 +64,9 @@ function main() {
 
   const currentBranch = () => {
     try {
-      return execSync('git rev-parse --abbrev-ref HEAD', { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      // Ici le dossier courant est le bon : c'est la que la commande controlee va s'executer.
+      if (!gitBin) return null;
+      return execFileSync(gitBin, ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     } catch (e) { return null; }
   };
   // Branche inconnue => prudence : on la traite comme main.
