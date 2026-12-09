@@ -61,9 +61,16 @@ try {
     }
   }
 
-  const lines = git(['status', '--porcelain']).stdout.split('\n').filter(Boolean);
+  // -z : noms bruts separes par NUL (sans -z, git echappe les accents et le nom ne designe plus le fichier).
+  const raw = git(['status', '--porcelain', '-z']).stdout.split('\0');
+  const lines = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (!raw[i]) continue;
+    lines.push(raw[i]);
+    if (/[RC]/.test(raw[i].slice(0, 2))) i++; // renommage ou copie : l'ancien nom suit dans une entree a part
+  }
   // Git sous Windows (autocrlf) marque parfois "modifie" un fichier au contenu identique : on confirme par un vrai diff.
-  const reallyChanged = (l) => { const f = l.slice(3).replace(/^.* -> /, '').replace(/^"|"$/g, '').trim(); return git(['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--', f]).status !== 0 || git(['diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv', '--', f]).status !== 0; };
+  const reallyChanged = (l) => { const f = l.slice(3); return git(['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--', f]).status !== 0 || git(['diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv', '--', f]).status !== 0; };
   const tracked = lines.filter((l) => !l.startsWith('??')).filter(reallyChanged);
   const untracked = lines.filter((l) => l.startsWith('??'));
   const names = (arr) => arr.slice(0, 5).map((l) => l.slice(3).trim()).join(', ') + (arr.length > 5 ? `, +${arr.length - 5}` : '');
