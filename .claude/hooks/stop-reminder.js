@@ -6,7 +6,8 @@
 //     Un hook ne voit pas la duree de la session : on la reconstitue depuis le premier evenement Stop. Si plus de
 //     90 minutes s'ecoulent entre la fin d'un tour et le message suivant de l'utilisateur (lu dans le transcript),
 //     le compteur repart de zero (session laissee ouverte la nuit). Un tour long ne compte pas comme inactivite.
-//     Pas de rappel sans session_id. Fichiers d'etat dans le dossier temporaire, purges apres 7 jours.
+//     Pas de rappel de duree sans session_id (et rappel Git non memorise : il s'affiche a chaque tour).
+//     Fichiers d'etat dans le dossier temporaire, purges 7 jours apres leur dernier Stop.
 //     Tests : CLAUDE_STOP_TEST=1 et CLAUDE_STOP_NOW=<horodatage ms> simulent l'horloge.
 // Ne bloque jamais, ne relance jamais Claude.
 const fs = require('fs');
@@ -62,13 +63,14 @@ try {
 
   // Fichiers d'etat des sessions passees (claude-time-*, claude-stop-*) : supprimes au bout de 7 jours.
   // Lance seulement au premier Stop d'une session, pour ne pas parcourir le dossier temporaire a chaque tour.
-  const purgeOldState = () => {
+  // Le motif ne retient que les noms ecrits par ce hook (cle = session + fin du chemin du projet en hexadecimal).
+  const purgeOldState = (now) => {
     const dir = os.tmpdir();
-    const limit = Date.now() - PURGE_AFTER_MS;
+    const limit = now - PURGE_AFTER_MS;
     let names = [];
     try { names = fs.readdirSync(dir); } catch (e) { return; }
     for (const name of names) {
-      if (!/^claude-(time|stop)-[\w-]+\.(json|txt)$/.test(name)) continue;
+      if (!/^claude-(time-[\w-]+-[0-9a-f]+\.json|stop-[\w-]+-[0-9a-f]+\.txt)$/.test(name)) continue;
       const f = path.join(dir, name);
       try { if (fs.statSync(f).mtimeMs < limit) fs.unlinkSync(f); } catch (e) { /* deja supprime ou verrouille */ }
     }
@@ -84,12 +86,13 @@ try {
     const now = fake || Date.now();
     const file = path.join(os.tmpdir(), `claude-time-${key}.json`);
     let st = { start: now, last: now, n: 0 };
+    let first = false;
     try {
       const s = JSON.parse(fs.readFileSync(file, 'utf8'));
       const ts = turnStart();
       const resumedAt = ts === null ? now : Math.min(now, ts);
       if (resumedAt - s.last <= IDLE_RESET_MS) st = s;
-    } catch (e) { purgeOldState(); /* premier evenement de la session */ }
+    } catch (e) { first = e.code === 'ENOENT'; /* premier evenement de la session (ou fichier illisible) */ }
     st.last = now;
     const n = Math.floor((now - st.start) / THRESHOLD_MS);
     let msg = '';
@@ -98,7 +101,8 @@ try {
       msg = `Session active depuis environ ${hours} h : bon moment pour un point d'etape (committer, mettre la doc a jour, faire un compte-rendu) ou reprendre dans une nouvelle session.`;
       st.n = n;
     }
-    try { fs.writeFileSync(file, JSON.stringify(st)); } catch (e) { /* ignore */ }
+    // Purge apres une ecriture reussie : si l'etat ne s'ecrit pas, on ne reparcourt pas le dossier a chaque tour.
+    try { fs.writeFileSync(file, JSON.stringify(st)); if (first) purgeOldState(now); } catch (e) { /* ignore */ }
     return msg;
   };
 
@@ -118,10 +122,15 @@ try {
     } catch (e) { /* aucun fichier a ignorer */ }
 
     const branch = git(['branch', '--show-current']).stdout.trim() || '(HEAD detache)';
-    const lines = git(['status', '--porcelain']).stdout.split('\n').filter(Boolean).map((l) => ({
-      untracked: l.startsWith('??'),
-      file: l.slice(3).replace(/^.* -> /, '').replace(/^"|"$/g, '').trim(),
-    })).filter((x) => !ignore.some((p) => x.file.startsWith(p)));
+    // -z : noms bruts separes par NUL (sans -z, git echappe les accents et le nom ne designe plus le fichier).
+    const raw = git(['status', '--porcelain', '-z']).stdout.split('\0');
+    let lines = [];
+    for (let i = 0; i < raw.length; i++) {
+      if (!raw[i]) continue;
+      lines.push({ untracked: raw[i].startsWith('??'), file: raw[i].slice(3) });
+      if (/[RC]/.test(raw[i].slice(0, 2))) i++; // renommage ou copie : l'ancien nom suit dans une entree a part
+    }
+    lines = lines.filter((x) => !ignore.some((p) => x.file.startsWith(p)));
     // Git sous Windows (autocrlf) marque parfois "modifie" un fichier au contenu identique : on confirme par un vrai diff.
     const reallyChanged = (f) => git(['diff', '--quiet', '--', f]).status !== 0 || git(['diff', '--cached', '--quiet', '--', f]).status !== 0;
     const modified = lines.filter((x) => !x.untracked).map((x) => x.file).filter(reallyChanged);
@@ -131,14 +140,18 @@ try {
     const up = git(['rev-list', '--count', '@{u}..HEAD']);
     if (up.status === 0) ahead = Number(up.stdout.trim()) || 0;
 
-    const memo = path.join(os.tmpdir(), `claude-stop-${key}.txt`);
-    const fingerprint = JSON.stringify([branch, modified, untracked, ahead]);
-    const last = fs.existsSync(memo) ? fs.readFileSync(memo, 'utf8') : '';
-
     const dirty = modified.length || untracked.length || ahead;
-    if (!dirty) { try { fs.writeFileSync(memo, ''); } catch (e) { /* ignore */ } return ''; }
-    if (fingerprint === last) return '';
-    try { fs.writeFileSync(memo, fingerprint); } catch (e) { /* ignore */ }
+    // Sans identifiant de session, le memo serait partage entre sessions (l'une masquerait le rappel de l'autre) :
+    // on ne memorise rien, le rappel s'affiche a chaque tour.
+    if (input.session_id) {
+      const memo = path.join(os.tmpdir(), `claude-stop-${key}.txt`);
+      const fingerprint = JSON.stringify([branch, modified, untracked, ahead]);
+      const last = fs.existsSync(memo) ? fs.readFileSync(memo, 'utf8') : '';
+      // Reecrit meme a l'identique : la date du fichier suit le dernier Stop, la purge epargne une session active.
+      try { fs.writeFileSync(memo, dirty ? fingerprint : ''); } catch (e) { /* ignore */ }
+      if (dirty && fingerprint === last) return '';
+    }
+    if (!dirty) return '';
 
     const names = (arr) => arr.slice(0, 4).join(', ') + (arr.length > 4 ? `, +${arr.length - 4}` : '');
     const parts = [];
