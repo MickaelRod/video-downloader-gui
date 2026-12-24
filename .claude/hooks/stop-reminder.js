@@ -4,10 +4,12 @@
 //     (un seul rappel par etat et par session ; .claude/status-ignore = prefixes de chemins a ne pas signaler) ;
 //  2. un rappel de point d'etape quand la session dure depuis 3 h (puis 6 h, 9 h...).
 //     Un hook ne voit pas la duree de la session : on la reconstitue depuis le premier evenement Stop. Si plus de
-//     90 minutes s'ecoulent entre la fin d'un tour et le message suivant de l'utilisateur (lu dans le transcript),
-//     le compteur repart de zero (session laissee ouverte la nuit). Un tour long ne compte pas comme inactivite.
+//     90 minutes s'ecoulent sans activite, le compteur repart de zero (session laissee ouverte la nuit).
+//     L'inactivite se mesure entre la fin d'une reponse (Stop) et le message suivant (UserPromptSubmit, meme
+//     script) : un long tour de travail n'est pas pris pour une pause. Sans ce second evenement configure,
+//     repli sur l'ecart entre deux Stop.
 //     Pas de rappel de duree sans session_id (et rappel Git non memorise : il s'affiche a chaque tour).
-//     Fichiers d'etat dans le dossier temporaire, purges 7 jours apres leur dernier Stop.
+//     Fichiers d'etat dans le dossier temporaire, purges au bout de 7 jours.
 //     Tests : CLAUDE_STOP_TEST=1 et CLAUDE_STOP_NOW=<horodatage ms> simulent l'horloge.
 // Ne bloque jamais, ne relance jamais Claude.
 const fs = require('fs');
@@ -30,75 +32,52 @@ try {
   try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch (e) { process.exit(0); }
   if (input.stop_hook_active) process.exit(0);
 
-  // Git tourne dans le dossier du projet, pas dans le dossier courant de Claude (qui peut etre une archive extraite).
   const projectDir = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
   const sid = String(input.session_id || 'sans-session').replace(/[^\w-]/g, '');
   const key = `${sid}-${Buffer.from(projectDir).toString('hex').slice(-16)}`;
 
-  // Heure du dernier vrai message de l'utilisateur (debut du tour qui se termine), lue dans la fin du transcript.
-  // L'inactivite se mesure entre le Stop precedent et ce message, pas jusqu'a la fin du tour : un tour de plus de
-  // 90 min (tache autonome) ne remet donc pas le compteur a zero.
-  // Renvoie un horodatage, -Infinity si le tour a commence avant la fin lue (tour tres long), null si illisible.
-  const turnStart = () => {
-    const tp = input.transcript_path;
-    if (!tp) return null;
-    let text;
-    try {
-      const fd = fs.openSync(tp, 'r');
-      try {
-        const size = fs.fstatSync(fd).size;
-        const len = Math.min(size, 4 * 1024 * 1024);
-        const buf = Buffer.alloc(len);
-        fs.readSync(fd, buf, 0, len, size - len);
-        text = buf.toString('utf8');
-      } finally { fs.closeSync(fd); }
-    } catch (e) { return null; }
-    const lines = text.split('\n');
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (!lines[i].includes('"user"')) continue;
-      let e;
-      try { e = JSON.parse(lines[i]); } catch (err) { continue; } // premiere ligne tronquee
-      if (e.type !== 'user' || e.isMeta || e.isSidechain || !e.timestamp) continue;
-      const c = e.message && e.message.content;
-      if (Array.isArray(c) && c.some((x) => x && x.type === 'tool_result')) continue;
-      const t = Date.parse(e.timestamp);
-      if (!Number.isNaN(t)) return t;
-    }
-    return -Infinity;
-  };
-
+  // --- 1. Duree de la session
+  // Horloge simulee pour les tests seulement (CLAUDE_STOP_TEST=1) : une variable oubliee seule ne fige pas le compteur.
+  const now = (process.env.CLAUDE_STOP_TEST === '1' && Number(process.env.CLAUDE_STOP_NOW)) || Date.now();
+  const timeFile = path.join(os.tmpdir(), `claude-time-${key}.json`);
+  const readTime = () => { try { return JSON.parse(fs.readFileSync(timeFile, 'utf8')); } catch (e) { return null; } };
   // Fichiers d'etat des sessions passees (claude-time-*, claude-stop-*) : supprimes au bout de 7 jours.
-  // Lance seulement au premier Stop d'une session, pour ne pas parcourir le dossier temporaire a chaque tour.
-  // Le motif ne retient que les noms ecrits par ce hook (cle = session + fin du chemin du projet en hexadecimal).
-  const purgeOldState = (now) => {
+  // Lance seulement au premier evenement d'une session, pour ne pas parcourir le dossier temporaire a chaque tour.
+  const purgeOldState = () => {
     const dir = os.tmpdir();
-    const limit = now - PURGE_AFTER_MS;
     let names = [];
     try { names = fs.readdirSync(dir); } catch (e) { return; }
     for (const name of names) {
       if (!/^claude-(time-[\w-]+-[0-9a-f]+\.json|stop-[\w-]+-[0-9a-f]+\.txt)$/.test(name)) continue;
       const f = path.join(dir, name);
-      try { if (fs.statSync(f).mtimeMs < limit) fs.unlinkSync(f); } catch (e) { /* deja supprime ou verrouille */ }
+      try { if (fs.statSync(f).mtimeMs < now - PURGE_AFTER_MS) fs.unlinkSync(f); } catch (e) { /* deja supprime ou verrouille */ }
     }
   };
+  // Purge apres une ecriture reussie : si l'etat ne s'ecrit pas, on ne reparcourt pas le dossier a chaque tour.
+  const writeTime = (st) => {
+    const first = !fs.existsSync(timeFile);
+    try { fs.writeFileSync(timeFile, JSON.stringify(st)); if (first) purgeOldState(); } catch (e) { /* ignore */ }
+  };
 
-  // --- 1. Duree de la session
+  if (input.hook_event_name === 'UserPromptSubmit') {
+    if (!input.session_id) process.exit(0);
+    // Nouveau message : la pause depuis la derniere reponse remet-elle le compteur a zero ?
+    // Aucune sortie : sur cet evenement, le texte ecrit serait ajoute au contexte de Claude.
+    const prev = readTime();
+    const st = prev && now - prev.last <= IDLE_RESET_MS ? prev : { start: now, last: now, n: 0 };
+    st.last = now;
+    st.prompts = true;
+    writeTime(st);
+    process.exit(0);
+  }
+
   const timeReminder = () => {
     // Sans identifiant de session, toutes les sessions du projet partageraient le meme compteur : pas de rappel.
     if (!input.session_id) return '';
-    // Horloge simulee pour les tests seulement, et seulement si CLAUDE_STOP_TEST=1 (une variable oubliee seule
-    // ne fige pas le compteur).
-    const fake = process.env.CLAUDE_STOP_TEST === '1' ? Number(process.env.CLAUDE_STOP_NOW) : 0;
-    const now = fake || Date.now();
-    const file = path.join(os.tmpdir(), `claude-time-${key}.json`);
+    const prev = readTime();
     let st = { start: now, last: now, n: 0 };
-    let first = false;
-    try {
-      const s = JSON.parse(fs.readFileSync(file, 'utf8'));
-      const ts = turnStart();
-      const resumedAt = ts === null ? now : Math.min(now, ts);
-      if (resumedAt - s.last <= IDLE_RESET_MS) st = s;
-    } catch (e) { first = e.code === 'ENOENT'; /* premier evenement de la session (ou fichier illisible) */ }
+    // Avec UserPromptSubmit, l'inactivite est deja jugee a chaque message ; sinon, entre deux Stop.
+    if (prev && (prev.prompts || now - prev.last <= IDLE_RESET_MS)) st = prev;
     st.last = now;
     const n = Math.floor((now - st.start) / THRESHOLD_MS);
     let msg = '';
@@ -107,24 +86,17 @@ try {
       msg = `Session active depuis environ ${hours} h : bon moment pour un point d'etape (committer, mettre la doc a jour, faire un compte-rendu) ou reprendre dans une nouvelle session.`;
       st.n = n;
     }
-    // Purge apres une ecriture reussie : si l'etat ne s'ecrit pas, on ne reparcourt pas le dossier a chaque tour.
-    try { fs.writeFileSync(file, JSON.stringify(st)); if (first) purgeOldState(now); } catch (e) { /* ignore */ }
+    writeTime(st);
     return msg;
   };
 
   // --- 2. Travail non sauvegarde
   const gitReminder = () => {
-    let cwd = projectDir;
-    // stdout vaut null si git ne demarre pas (absent du PATH) : on le ramene a '' pour ne pas planter.
-    const git = (args) => {
-      if (!gitBin) return { status: null, stdout: '' };
-      // core.fsmonitor=false : une config de depot piegee ne lance pas de commande a chaque status.
-      const r = spawnSync(gitBin, ['-c', 'core.fsmonitor=false', ...args], { cwd, encoding: 'utf8', timeout: 8000 });
-      return { status: r.status, stdout: r.stdout || '' };
-    };
+    // Git tourne dans le dossier du projet, pas dans le dossier courant de Claude (qui peut etre une archive extraite),
+    // avec core.fsmonitor=false : une config de depot piegee ne lance pas de commande a chaque status.
+    if (!gitBin) return '';
+    const git = (args) => spawnSync(gitBin, ['-c', 'core.fsmonitor=false', ...args], { cwd: projectDir, encoding: 'utf8', timeout: 8000 });
     if (git(['rev-parse', '--is-inside-work-tree']).stdout.trim() !== 'true') return '';
-    // git status donne des chemins depuis la racine : s'y placer, sinon git diff les cherche au mauvais endroit.
-    cwd = git(['rev-parse', '--show-toplevel']).stdout.trim() || cwd;
 
     let ignore = [];
     try {
@@ -133,25 +105,32 @@ try {
     } catch (e) { /* aucun fichier a ignorer */ }
 
     const branch = git(['branch', '--show-current']).stdout.trim() || '(HEAD detache)';
-    // -z : noms bruts separes par NUL (sans -z, git echappe les accents et le nom ne designe plus le fichier).
-    const raw = git(['status', '--porcelain', '-z']).stdout.split('\0');
-    let lines = [];
-    for (let i = 0; i < raw.length; i++) {
-      if (!raw[i]) continue;
-      lines.push({ untracked: raw[i].startsWith('??'), file: raw[i].slice(3) });
-      if (/[RC]/.test(raw[i].slice(0, 2))) i++; // renommage ou copie : l'ancien nom suit dans une entree a part
+    // Sortie -z : noms bruts, sans guillemets ni echappement (accents, tabulations).
+    // Renommage : "XY nouveau\0ancien\0", l'ancien nom est saute.
+    const raw = (git(['status', '--porcelain', '-z']).stdout || '').split('\0');
+    const lines = [];
+    for (let k = 0; k < raw.length; k++) {
+      const l = raw[k];
+      if (!l) continue;
+      lines.push({ untracked: l.startsWith('??'), file: l.slice(3) });
+      if (/^[RC]/.test(l)) k++;
     }
-    lines = lines.filter((x) => !ignore.some((p) => x.file.startsWith(p)));
-    // Git sous Windows (autocrlf) marque parfois "modifie" un fichier au contenu identique : on confirme par un vrai diff.
-    // --no-ext-diff --no-textconv : aucun programme de diff externe defini par la config du depot.
-    const diffQuiet = (cached, f) => git(['diff', ...(cached ? ['--cached'] : []), '--quiet', '--no-ext-diff', '--no-textconv', '--', f]).status !== 0;
-    const reallyChanged = (f) => diffQuiet(false, f) || diffQuiet(true, f);
-    const modified = lines.filter((x) => !x.untracked).map((x) => x.file).filter(reallyChanged);
-    const untracked = lines.filter((x) => x.untracked).map((x) => x.file);
+    const kept = lines.filter((x) => !ignore.some((p) => x.file.startsWith(p)));
+    // Git sous Windows (autocrlf) marque parfois "modifie" un fichier au contenu identique : on
+    // confirme par un vrai diff, en deux appels pour tous les fichiers (un par fichier serait lent).
+    const diffNames = (extra) => (git(['diff', ...extra, '--no-ext-diff', '--no-textconv', '--name-only', '-z']).stdout || '').split('\0').filter(Boolean);
+    const changed = new Set([...diffNames([]), ...diffNames(['--cached'])]);
+    const modified = kept.filter((x) => !x.untracked && changed.has(x.file)).map((x) => x.file);
+    const untracked = kept.filter((x) => x.untracked).map((x) => x.file);
 
     let ahead = 0;
     const up = git(['rev-list', '--count', '@{u}..HEAD']);
     if (up.status === 0) ahead = Number(up.stdout.trim()) || 0;
+    else if ((git(['remote']).stdout || '').trim()) {
+      // Pas de branche amont (branche jamais poussee, HEAD detache) : commits absents de toute branche distante.
+      const loc = git(['rev-list', '--count', 'HEAD', '--not', '--remotes']);
+      if (loc.status === 0) ahead = Number(loc.stdout.trim()) || 0;
+    }
 
     const dirty = modified.length || untracked.length || ahead;
     // Sans identifiant de session, le memo serait partage entre sessions (l'une masquerait le rappel de l'autre) :
@@ -174,8 +153,8 @@ try {
     return 'Rappel : ' + parts.join(', ') + '.';
   };
 
-  // Chaque rappel est isole : une erreur dans l'un ne supprime pas l'autre.
-  const safe = (fn) => { try { return fn(); } catch (e) { return ''; } };
+  // Chaque rappel isole : une erreur dans l'un (git absent...) n'empeche pas l'autre.
+  const safe = (f) => { try { return f(); } catch (e) { return ''; } };
   const messages = [safe(gitReminder), safe(timeReminder)].filter(Boolean);
   if (messages.length) process.stdout.write(JSON.stringify({ systemMessage: messages.join(' ') }));
 } catch (e) {

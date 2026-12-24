@@ -25,11 +25,8 @@ try {
   // Git tourne dans le dossier du projet, pas dans le dossier courant de Claude (qui peut etre une archive extraite),
   // avec core.fsmonitor=false : une config de depot piegee ne lance pas de commande a chaque status.
   if (!gitBin) process.exit(0);
-  let cwd = projectDir;
-  const git = (args, timeout) => spawnSync(gitBin, ['-c', 'core.fsmonitor=false', ...args], { cwd, encoding: 'utf8', timeout: timeout || 5000 });
+  const git = (args, timeout) => spawnSync(gitBin, ['-c', 'core.fsmonitor=false', ...args], { cwd: projectDir, encoding: 'utf8', timeout: timeout || 5000 });
   if (git(['rev-parse', '--is-inside-work-tree']).stdout.trim() !== 'true') process.exit(0);
-  // git status donne des chemins depuis la racine : s'y placer, sinon git diff les cherche au mauvais endroit.
-  cwd = git(['rev-parse', '--show-toplevel']).stdout.trim() || cwd;
 
   // Session cloud : l'identite Git par defaut est "Claude", ce qui fait apparaitre Claude comme contributeur.
   // On la remplace (config locale du clone, jamais commitee) par celle de Mickael.
@@ -48,35 +45,76 @@ try {
     if (m === 'main' || m === 'branch') mode = m;
   } catch (e) { /* defaut */ }
 
-  const branch = git(['branch', '--show-current']).stdout.trim() || '(HEAD detache)';
   const fetched = git(['fetch', '-q', 'origin'], 8000).status === 0;
 
+  // Mode main en session cloud : la session demarre sur une branche claude/... qu'on ne pousse jamais
+  // (seul main est pousse). Le hook Stop de l'environnement cloud compare la branche courante a
+  // origin/<branche> et reclamerait sans fin un push de claude/... : on bascule donc sur main
+  // (suivie sur origin/main), ou il ne signale que le travail reellement absent de GitHub.
+  // Seulement si c'est sans risque : arbre propre et aucun commit de claude/... absent d'origin/main.
+  let switchNote = '';
+  const startBranch = git(['branch', '--show-current']).stdout.trim();
+  const hasOriginMain = git(['rev-parse', '-q', '--verify', 'refs/remotes/origin/main']).status === 0;
+  if (mode === 'main' && process.env.CLAUDE_CODE_REMOTE === 'true' && fetched && startBranch.startsWith('claude/') && !hasOriginMain) {
+    // Depot dont la branche principale n'est pas main (master...) ou distant vide : rien vers quoi basculer.
+    switchNote = `Reste sur ${startBranch} : pas de branche origin/main sur GitHub (branche principale autrement nommee ?). Verifier avec Mickael ou pousser le travail.`;
+  } else if (mode === 'main' && process.env.CLAUDE_CODE_REMOTE === 'true' && fetched && startBranch.startsWith('claude/')) {
+    const hasCommit = git(['rev-parse', '-q', '--verify', 'HEAD']).status === 0;
+    const clean = git(['status', '--porcelain', '--untracked-files=no']).stdout.trim() === '';
+    const merged = git(['merge-base', '--is-ancestor', 'HEAD', 'origin/main']).status === 0;
+    const hasMain = git(['rev-parse', '-q', '--verify', 'refs/heads/main']).status === 0;
+    const mainBehind = !hasMain || git(['merge-base', '--is-ancestor', 'main', 'origin/main']).status === 0;
+    if (hasCommit && clean && merged && mainBehind) {
+      const ok = hasMain
+        ? git(['checkout', '-q', 'main']).status === 0 && git(['merge', '-q', '--ff-only', 'origin/main']).status === 0
+        : git(['checkout', '-q', '-b', 'main', 'origin/main']).status === 0;
+      if (ok) {
+        git(['branch', '-q', '--set-upstream-to=origin/main', 'main']);
+        switchNote = `Session basculee de ${startBranch} vers main (mode main) : commiter sur main et pousser main.`;
+      } else {
+        // Ex. fichier non suivi en conflit avec un fichier de origin/main : on revient a la branche de depart.
+        if (git(['branch', '--show-current']).stdout.trim() !== startBranch) git(['checkout', '-q', startBranch]);
+        switchNote = `Reste sur ${startBranch} : bascule vers main refusee par git (fichier non suivi en conflit ?). Le hook Stop de l'environnement reclamera un push de cette branche : ne pas la pousser, integrer le travail dans main.`;
+      }
+    } else {
+      switchNote = `Reste sur ${startBranch} : ${!hasCommit ? 'branche sans commit' : !clean ? 'modifications non commitees' : !merged ? 'commits absents de origin/main' : 'main local a diverge de origin/main'}. Le hook Stop de l'environnement reclamera un push de cette branche : ne pas la pousser, integrer le travail dans main.`;
+    }
+  }
+  const branch = git(['branch', '--show-current']).stdout.trim() || '(HEAD detache)';
+
   let sync = 'synchronisation avec GitHub non verifiee (fetch impossible)';
-  if (fetched) {
-    const r = git(['rev-list', '--left-right', '--count', `origin/${branch}...HEAD`]);
+  if (branch === '(HEAD detache)') {
+    sync = 'HEAD detache, synchronisation non applicable';
+  } else if (fetched) {
+    // Branche amont reelle si elle existe (main suivie sur origin/main...), sinon origin/<branche>.
+    const upstream = git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']).stdout.trim() || `origin/${branch}`;
+    const r = git(['rev-list', '--left-right', '--count', `${upstream}...HEAD`]);
     if (r.status === 0) {
       const [behind, ahead] = r.stdout.trim().split(/\s+/).map(Number);
       sync = behind === 0 && ahead === 0
         ? 'a jour avec GitHub'
-        : `${behind} commit(s) de retard, ${ahead} commit(s) d'avance sur origin/${branch}`;
+        : `${behind} commit(s) de retard, ${ahead} commit(s) d'avance sur ${upstream}`;
     } else {
-      sync = `pas de branche origin/${branch} (branche locale uniquement)`;
+      sync = `pas de branche ${upstream} (branche locale uniquement)`;
     }
   }
 
-  // -z : noms bruts separes par NUL (sans -z, git echappe les accents et le nom ne designe plus le fichier).
-  const raw = git(['status', '--porcelain', '-z']).stdout.split('\0');
-  const lines = [];
-  for (let i = 0; i < raw.length; i++) {
-    if (!raw[i]) continue;
-    lines.push(raw[i]);
-    if (/[RC]/.test(raw[i].slice(0, 2))) i++; // renommage ou copie : l'ancien nom suit dans une entree a part
+  // Sortie -z : noms bruts, sans guillemets ni echappement ; renommage "XY nouveau\0ancien\0".
+  // Chemins relatifs a la racine, comme ceux de git diff --name-only (cwd en sous-dossier compris).
+  const raw = (git(['status', '--porcelain', '-z']).stdout || '').split('\0');
+  const entries = [];
+  for (let k = 0; k < raw.length; k++) {
+    if (!raw[k]) continue;
+    entries.push({ untracked: raw[k].startsWith('??'), file: raw[k].slice(3) });
+    if (/^[RC]/.test(raw[k])) k++;
   }
-  // Git sous Windows (autocrlf) marque parfois "modifie" un fichier au contenu identique : on confirme par un vrai diff.
-  const reallyChanged = (l) => { const f = l.slice(3); return git(['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--', f]).status !== 0 || git(['diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv', '--', f]).status !== 0; };
-  const tracked = lines.filter((l) => !l.startsWith('??')).filter(reallyChanged);
-  const untracked = lines.filter((l) => l.startsWith('??'));
-  const names = (arr) => arr.slice(0, 5).map((l) => l.slice(3).trim()).join(', ') + (arr.length > 5 ? `, +${arr.length - 5}` : '');
+  // Git sous Windows (autocrlf) marque parfois "modifie" un fichier au contenu identique : on
+  // confirme par un vrai diff, en deux appels pour tout le depot (un par fichier serait lent).
+  const diffNames = (extra) => (git(['diff', ...extra, '--no-ext-diff', '--no-textconv', '--name-only', '-z']).stdout || '').split('\0').filter(Boolean);
+  const changed = new Set([...diffNames([]), ...diffNames(['--cached'])]);
+  const tracked = entries.filter((x) => !x.untracked && changed.has(x.file)).map((x) => x.file);
+  const untracked = entries.filter((x) => x.untracked).map((x) => x.file);
+  const names = (arr) => arr.slice(0, 5).join(', ') + (arr.length > 5 ? `, +${arr.length - 5}` : '');
   const last = git(['log', '-1', '--format=%h %cs %s']).stdout.trim();
 
   const out = [
@@ -88,6 +126,7 @@ try {
     `- Dernier commit : ${last || 'aucun'}`,
   ];
 
+  if (switchNote) out.push(`- ${switchNote}`);
   if (identityNote) out.unshift(identityNote);
 
   // Projet prevu pour le local : avertir si la session tourne dans le cloud.
