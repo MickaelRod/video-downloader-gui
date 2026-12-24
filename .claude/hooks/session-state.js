@@ -25,8 +25,11 @@ try {
   // Git tourne dans le dossier du projet, pas dans le dossier courant de Claude (qui peut etre une archive extraite),
   // avec core.fsmonitor=false : une config de depot piegee ne lance pas de commande a chaque status.
   if (!gitBin) process.exit(0);
-  const git = (args, timeout) => spawnSync(gitBin, ['-c', 'core.fsmonitor=false', ...args], { cwd: projectDir, encoding: 'utf8', timeout: timeout || 5000 });
+  let cwd = projectDir;
+  const git = (args, timeout) => spawnSync(gitBin, ['-c', 'core.fsmonitor=false', ...args], { cwd, encoding: 'utf8', timeout: timeout || 5000 });
   if (git(['rev-parse', '--is-inside-work-tree']).stdout.trim() !== 'true') process.exit(0);
+  // git status donne des chemins depuis la racine : s'y placer, sinon git diff les cherche au mauvais endroit.
+  cwd = git(['rev-parse', '--show-toplevel']).stdout.trim() || cwd;
 
   // Session cloud : l'identite Git par defaut est "Claude", ce qui fait apparaitre Claude comme contributeur.
   // On la remplace (config locale du clone, jamais commitee) par celle de Mickael.

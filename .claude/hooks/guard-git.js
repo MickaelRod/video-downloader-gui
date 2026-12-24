@@ -32,7 +32,7 @@ try {
 
 function main() {
   let input = {};
-  try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch (e) { process.exit(0); }
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch (e) { decide('ask', 'Hook guard-git : entree illisible, confirmation requise par precaution.'); }
   if (input.tool_name && input.tool_name !== 'Bash') process.exit(0);
   const raw = (input.tool_input && input.tool_input.command) || '';
   if (!raw) process.exit(0);
@@ -55,12 +55,49 @@ function main() {
 
   // Retire heredocs et chaines entre guillemets (ex. messages de commit)
   // pour ne pas declencher sur du texte.
-  const cmd = raw
-    .replace(/<<-?\s*['"]?(\w+)['"]?[\s\S]*?\n\s*\1\b/g, ' ')
-    .replace(/"(?:[^"\\]|\\.)*"/g, '""')
-    .replace(/'[^']*'/g, "''");
+  // Un mot seul entre guillemets est garde ("--force", "+main") : c'est un argument, pas un message.
+  const sansHeredoc = raw.replace(/<<-?\s*['"]?(\w+)['"]?[\s\S]*?\n\s*\1\b/g, ' ');
+  // Commandes imbriquees dans une chaine : bash -c "...", eval "...", "$(...)".
+  const imbriquees = [
+    ...[...sansHeredoc.matchAll(/\b(?:(?:ba|z|da)?sh\s+(?:-\w+\s+)*-\w*c|eval)\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/g)].map((m) => m[1] || m[2] || ''),
+    ...[...sansHeredoc.matchAll(/"((?:[^"\\]|\\.)*)"/g)].flatMap((m) => [...m[1].matchAll(/\$\(([^)]*)\)/g)].map((x) => x[1])),
+  ];
+  const motSeul = (vide) => (m, contenu) => (/^[^\s"'`$;&|()]+$/.test(contenu) ? contenu : vide);
+  // Substitutions hors guillemets : analysees a part et remplacees par un mot, pour ne pas couper la commande
+  // qui les contient (rm $(pwd)/x -rf).
+  const substitutions = [];
+  const aPart = (m, contenu) => { substitutions.push(contenu); return '$_'; };
+  const principal = [sansHeredoc, ...imbriquees].join('\n')
+    .replace(/\\\n/g, ' ')
+    .replace(/"((?:[^"\\]|\\.)*)"/g, motSeul('""'))
+    .replace(/'([^']*)'/g, motSeul("''"))
+    .replace(/\$\(([^()]*)\)/g, aPart)
+    .replace(/`([^`]*)`/g, aPart);
+  const cmd = [principal, ...substitutions].join('\n');
 
-  const segments = cmd.split(/&&|\|\||;|\||\n/).map((s) => s.trim()).filter(Boolean);
+  // Accolade : separateur seulement si elle est isolee ({ cmd; }), pas dans HEAD@{1} ni ${VAR}.
+  const segments = cmd.split(/&&|\|\||[;|&\n()`]|(?<!\S)[{}](?!\S)/).map((s) => s.trim()).filter(Boolean);
+
+  // Retire ce qui precede la commande reelle : VAR=x, sudo, env... et le chemin (/bin/rm -> rm).
+  const nettoyer = (tokens) => {
+    const t = [...tokens];
+    while (t.length) {
+      if (/^\w+=/.test(t[0]) || /^(if|then|else|elif|do|while|until|!)$/.test(t[0])) t.shift();
+      else if (/^(sudo|env|command|exec|nohup|time|xargs)$/.test(t[0].split('/').pop())) {
+        t.shift();
+        while (t.length && t[0].startsWith('-')) t.shift();
+      } else break;
+    }
+    if (t.length) t[0] = t[0].split('/').pop().replace(/\.exe$/, '');
+    // Options globales de git placees avant la sous-commande (git -C dossier push).
+    if (t[0] === 'git') {
+      while (t.length > 1 && t[1].startsWith('-')) {
+        const avecValeur = /^(-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/.test(t[1]);
+        t.splice(1, avecValeur ? 2 : 1);
+      }
+    }
+    return t;
+  };
 
   const currentBranch = () => {
     try {
@@ -71,12 +108,13 @@ function main() {
   };
   // Branche inconnue => prudence : on la traite comme main.
   const onMain = () => { const b = currentBranch(); return b === null || /^(main|master)$/.test(b); };
-  const isMain = (t) => /^(\+?[\w\/.-]*:)?(main|master)$/.test(t) || /^refs\/heads\/(main|master)$/.test(t);
+  const isMain = (t) => /^\+?([^:]*:)?(refs\/heads\/)?(main|master)$/.test(t);
 
-  const touchesMainViaCheckout = segments.some((s) => /^git\s+(checkout|switch)\b.*\b(main|master)\b/.test(s));
+  const touchesMainViaCheckout = segments.some((s) => /^git\s+(checkout|switch)\b.*\b(main|master)\b/.test(nettoyer(s.split(/\s+/)).join(' ')));
 
   for (const seg of segments) {
-    const tokens = seg.split(/\s+/);
+    const tokens = nettoyer(seg.split(/\s+/));
+    if (!tokens.length) continue;
 
     // rm -rf (toutes variantes de flags)
     if (tokens[0] === 'rm') {
@@ -94,12 +132,19 @@ function main() {
       decide('deny', 'BLOQUE : git reset --hard interdit par le hook.');
     }
 
+    if (tokens[0] === 'git' && sub === 'clean' && args.some((a) => a === '--force' || /^-[a-zA-Z]*f/.test(a))) {
+      decide('ask', 'git clean supprime definitivement les fichiers non suivis : confirmation requise.');
+    }
+
     if (tokens[0] === 'git' && sub === 'push') {
       const rest = args.slice(args.indexOf('push') + 1);
       const flags = rest.filter((a) => a.startsWith('-'));
       const refs = rest.filter((a) => !a.startsWith('-'));
       if (flags.some((f) => /^--force/.test(f) || /^-[a-zA-Z]*f/.test(f)) || refs.some((r) => r.startsWith('+'))) {
         decide('deny', 'BLOQUE : push --force interdit par le hook.');
+      }
+      if (flags.some((f) => /^--(mirror|prune)$/.test(f))) {
+        decide('deny', 'BLOQUE : push --mirror et --prune interdits par le hook (ils suppriment des branches distantes).');
       }
       if (flags.some((f) => f === '-d' || f === '--delete') || refs.some((r) => /^:\S+/.test(r))) {
         decide('deny', 'BLOQUE : suppression de branche distante interdite par le hook.');
@@ -108,7 +153,7 @@ function main() {
         const explicit = refs.slice(1); // refs[0] = remote
         const toMain = explicit.length
           ? explicit.some(isMain)
-          : onMain();
+          : onMain() || flags.some((f) => /^--(all|branches)$/.test(f));
         if (toMain) decide('ask', 'Push vers main (= mise en production) : confirmation requise.');
       }
     }

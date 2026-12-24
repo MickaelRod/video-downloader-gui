@@ -114,14 +114,17 @@ try {
 
   // --- 2. Travail non sauvegarde
   const gitReminder = () => {
+    let cwd = projectDir;
     // stdout vaut null si git ne demarre pas (absent du PATH) : on le ramene a '' pour ne pas planter.
     const git = (args) => {
       if (!gitBin) return { status: null, stdout: '' };
       // core.fsmonitor=false : une config de depot piegee ne lance pas de commande a chaque status.
-      const r = spawnSync(gitBin, ['-c', 'core.fsmonitor=false', ...args], { cwd: projectDir, encoding: 'utf8', timeout: 8000 });
+      const r = spawnSync(gitBin, ['-c', 'core.fsmonitor=false', ...args], { cwd, encoding: 'utf8', timeout: 8000 });
       return { status: r.status, stdout: r.stdout || '' };
     };
     if (git(['rev-parse', '--is-inside-work-tree']).stdout.trim() !== 'true') return '';
+    // git status donne des chemins depuis la racine : s'y placer, sinon git diff les cherche au mauvais endroit.
+    cwd = git(['rev-parse', '--show-toplevel']).stdout.trim() || cwd;
 
     let ignore = [];
     try {
