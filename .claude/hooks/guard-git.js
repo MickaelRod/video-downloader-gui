@@ -545,9 +545,15 @@ function main() {
         denies.push('BLOQUE : push --force interdit par le hook.');
       }
       // --mirror et --prune suppriment aussi des branches distantes.
-      if (flags.some((f) => shortHas(f, 'd') || ['--delete', '--mirror', '--prune'].some((o) => longPrefix(f, o, 3)))
-          || refs.some((r) => /^:\S+/.test(r))) {
-        denies.push('BLOQUE : suppression de branche distante interdite par le hook.');
+      // Exception (demande de Mickael, 2026-12-27) : branches dev* nommees une a une, avec confirmation.
+      const purge = flags.some((f) => ['--mirror', '--prune'].some((o) => longPrefix(f, o, 3)));
+      const delFlag = flags.some((f) => shortHas(f, 'd') || longPrefix(f, '--delete', 3));
+      const colon = refs.filter((r) => /^:\S+/.test(r)).map((r) => r.slice(1));
+      if (purge || delFlag || colon.length) {
+        const targets = delFlag ? refs.slice(1) : colon;
+        const devOnly = !purge && targets.length > 0 && targets.every((r) => /^(refs\/heads\/)?dev[\w.\/-]*$/.test(r));
+        if (devOnly) asks.push('Suppression de branche distante (' + targets.join(', ') + ') : confirmation requise.');
+        else denies.push('BLOQUE : suppression de branche distante interdite par le hook (sauf branches dev*, nommees explicitement).');
       }
       if (mode === 'branch') {
         const explicit = refs.slice(1); // refs[0] = remote
