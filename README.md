@@ -26,7 +26,7 @@
 - Python 3.10+
 - At least one of / au moins l'un des deux :
   - [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`pip install yt-dlp`)
-  - [ffmpeg](https://ffmpeg.org/download.html) (must be available in your system `PATH`)
+  - [ffmpeg](https://ffmpeg.org/download.html) (both `ffmpeg` and `ffprobe` must be available in your system `PATH`)
 - Optional / optionnel : [curl_cffi](https://github.com/lexiforest/curl_cffi) — required by some streaming platforms for yt-dlp. Only versions `0.5.10` or `0.10.x` are currently supported by yt-dlp. / requis par certaines plateformes de streaming pour yt-dlp. Seules les versions `0.5.10` ou `0.10.x` sont actuellement supportées par yt-dlp. `pip install -r requirements.txt`
 - Optional / optionnel : [deno](https://deno.com/) (must be available in your system `PATH`) — lets yt-dlp automatically retry past some bot-check walls. / (doit être disponible dans le `PATH` du système) — permet à yt-dlp de retenter automatiquement face à certaines vérifications anti-bot.
 
@@ -40,8 +40,8 @@ The app detects available dependencies at startup and shows their status on the 
 
 ## Development / Développement
 
-- **EN**: `pip install -r requirements-dev.txt` then `python -m pytest` runs the unit test suite covering the pure helper functions (filename sanitization, progress parsing, etc.), and `ruff check .` runs the linter (config in `ruff.toml`). Both run automatically on GitHub Actions for every push and pull request.
-- **FR** : `pip install -r requirements-dev.txt` puis `python -m pytest` exécute la suite de tests unitaires couvrant les fonctions utilitaires pures (nettoyage de nom de fichier, analyse de la progression, etc.), et `ruff check .` exécute le linter (configuration dans `ruff.toml`). Les deux s'exécutent automatiquement via GitHub Actions à chaque push et pull request.
+- **EN**: `pip install -r requirements-dev.txt` then `python -m pytest` runs the unit test suite covering the pure helper functions (filename sanitization, progress parsing, etc.), and `ruff check .` runs the linter (config in `ruff.toml`). Both run automatically on GitHub Actions for pushes to `main` and `dev` and for pull requests targeting `main`.
+- **FR** : `pip install -r requirements-dev.txt` puis `python -m pytest` exécute la suite de tests unitaires couvrant les fonctions utilitaires pures (nettoyage de nom de fichier, analyse de la progression, etc.), et `ruff check .` exécute le linter (configuration dans `ruff.toml`). Les deux s'exécutent automatiquement via GitHub Actions à chaque push sur `main` ou `dev` et à chaque pull request vers `main`.
 
 ## Known limitation / Limitation connue
 
