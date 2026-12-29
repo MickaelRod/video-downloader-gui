@@ -130,7 +130,8 @@ function findPushes(command, bash, cwd) {
 
 const isDoc = (f) => /\.(md|mdx|rst)$/i.test(f) || /(^|\/)(LICENSE|CHANGELOG)(\.txt)?$/i.test(f);
 // Fichiers sans effet sur la doc : outillage, medias, verrous, tests, sitemap.
-const isNeutral = (f) => /^(\.claude|\.github|\.vscode|\.idea)\//.test(f)
+// .github/workflows/ n'y est pas : un workflow decrit le deploiement, que le README doit suivre.
+const isNeutral = (f) => /^(\.claude|\.vscode|\.idea)\//.test(f) || /^\.github\/(?!workflows\/)/.test(f)
   || /(^|\/)(\.git(ignore|attributes)|\.editorconfig|robots\.txt|llms\.txt|sitemap[^/]*\.xml)$/i.test(f)
   || /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|composer\.lock|uv\.lock|poetry\.lock)$/.test(f)
   || /(^|\/)(tests?|__tests__|vendor|node_modules|dist|build)\//i.test(f)
