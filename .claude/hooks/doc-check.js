@@ -22,6 +22,23 @@ const gitBin = process.platform !== 'win32' ? 'git' : (process.env.PATH || '').s
   .map((d) => d.replace(/"/g, '').trim()).filter((d) => path.isAbsolute(d))
   .map((d) => path.join(d, 'git.exe')).find((f) => fs.existsSync(f)) || null;
 
+// Position de la parenthese qui ferme celle ouverte en "from", en sautant les chaines.
+function closing(src, from) {
+  let depth = 0; let quote = '';
+  for (let i = from; i < src.length; i++) {
+    const c = src[i];
+    if (c === '\\' && quote !== "'") i++;
+    else if (quote) { if (c === quote) quote = ''; }
+    else if (c === '"' || c === "'") quote = c;
+    else if (c === '(') depth++;
+    else if (c === ')' && !--depth) return i;
+  }
+  return src.length - 1;
+}
+
+// Chemin reseau (//serveur/partage) : le consulter contacterait le serveur avant la demande de permission.
+const isRemote = (p) => /^[\\/]{2}/.test(p);
+
 // Decoupe la commande en commandes simples (mots sans guillemets). Les textes cites et les commentaires ne sont
 // ainsi jamais pris pour un push. "(" et ")" sont gardes pour annuler les cd d'un sous-shell.
 function split(command, bash) {
@@ -39,6 +56,11 @@ function split(command, bash) {
       if (c === quote) quote = '';
       else if (!bash && quote === '"' && c === '`') word += src[++i] || '';
       else if (bash && quote === '"' && c === '\\' && '"\\$`'.includes(src[i + 1])) word += src[++i];
+      else if (bash && quote === '"' && c === '$' && src[i + 1] === '(') {
+        // "$(echo "l'ajout")" : les guillemets de la substitution ne ferment pas la chaine exterieure.
+        const end = closing(src, i + 1);
+        word += src.slice(i, end + 1); i = end;
+      }
       else word += c;
     } else if (c === '"' || c === "'") { quote = c; word = word || ''; }
     else if (!bash && c === '`') word = (word || '') + (src[++i] || '');
@@ -59,9 +81,12 @@ function findPushes(command, bash, cwd) {
   const toPath = (p) => {
     const root = process.env.CLAUDE_PROJECT_DIR || cwd;
     const q = p.replace(/\$(\{CLAUDE_PROJECT_DIR\}|env:CLAUDE_PROJECT_DIR|CLAUDE_PROJECT_DIR)/gi, () => root);
-    return process.platform === 'win32' ? q.replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:') : q;
+    const h = q.replace(/^~(?=$|[\\/])/, () => os.homedir());
+    return process.platform !== 'win32' ? h : h.replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:');
   };
-  const pushes = []; const stack = []; let dir = cwd;
+  // dir vaut null apres un cd qu'on ne sait pas suivre (variable, dossier pas encore cree) : mieux vaut ne
+  // rien controler que de controler un autre depot que celui vise.
+  const pushes = []; const stack = []; const pushed = []; let dir = cwd;
   // Ce que la commande fait avant le push, separement pour chaque depot.
   const states = new Map();
   const stateOf = (from) => {
@@ -72,7 +97,7 @@ function findPushes(command, bash, cwd) {
   };
   for (const words of split(command, bash)) {
     if (words[0] === '(') { stack.push(dir); continue; }
-    if (words[0] === ')') { dir = stack.pop() || dir; continue; }
+    if (words[0] === ')') { if (stack.length) dir = stack.pop(); continue; }
     const w = words.slice();
     // Mots qui precedent une commande : affectations (Bash et PowerShell), conditions, lanceurs.
     for (;;) {
@@ -83,32 +108,42 @@ function findPushes(command, bash, cwd) {
       else break;
     }
     const name = (w.shift() || '').split(/[\\/]/).pop().toLowerCase();
+    if (/^(popd|pop-location)$/.test(name)) { if (pushed.length) dir = pushed.pop(); continue; }
     if (/^(cd|pushd|set-location|push-location|sl)$/.test(name)) {
+      if (/^(pushd|push-location)$/.test(name)) pushed.push(dir);
       const to = w.find((a) => !/^(-path|-literalpath|--|\/d)$/i.test(a));
-      const next = to && path.resolve(dir, toPath(to));
-      if (next && fs.existsSync(next)) dir = next;
+      const target = to && toPath(to);
+      const next = target && !isRemote(target) && (path.isAbsolute(target) ? path.resolve(target) : dir && path.resolve(dir, target));
+      dir = next && fs.existsSync(next) ? next : null;
       continue;
     }
     if (name !== 'git' && name !== 'git.exe') continue;
     let at = dir;
     while (w.length && w[0].startsWith('-')) {
       const o = w.shift();
-      if (o === '-C') at = path.resolve(at, toPath(w.shift() || '.'));
+      if (o === '-C') {
+        const to = toPath(w.shift() || '.');
+        at = isRemote(to) ? null : path.isAbsolute(to) ? path.resolve(to) : at && path.resolve(at, to);
+      }
       else if (o === '-c') w.shift();
     }
     const sub = w.shift();
+    if (!at) continue;
     const done = stateOf(at);
-    const args = w.filter((a) => !/^\d*[<>]/.test(a));
+    // "> fichier" : la cible d'une redirection n'est pas un argument de git.
+    const args = w.filter((a, k) => !/^\d*[<>]/.test(a) && !/^\d*(>>?|<)$/.test(w[k - 1] || ''));
     const plain = args.filter((a) => !a.startsWith('-'));
     const short = (l) => args.some((a) => new RegExp(`^-[a-zA-Z]*${l}`).test(a));
     if (sub === 'add') {
-      if (short('A') || args.includes('--all') || plain.includes('.')) { done.all = true; done.untracked = true; }
+      // "git add ." ne prend que le dossier courant : c'est un chemin comme un autre.
+      if ((short('A') || args.includes('--all')) && !plain.length) { done.all = true; done.untracked = true; }
       else if (short('u') || args.includes('--update')) done.all = true;
       else done.add.push(...plain.map((f) => [at, f]));
     } else if (sub === 'rm' || sub === 'mv') done.rm.push(...plain.map((f) => [at, f]));
     else if (sub === 'commit') {
       done.commit = true;
-      if (short('a') || args.includes('--all')) done.all = true;
+      // "-mmaj" : ce qui suit m, F, C, c ou S est une valeur, pas des options.
+      if (args.includes('--all') || args.some((a) => /^-[a-zA-Z]/.test(a) && a.slice(1).split(/[mFCcS]/)[0].includes('a'))) done.all = true;
       // "git commit -m x fichier" : la valeur d'une option n'est pas un chemin.
       const paths = args.filter((a, k) => !a.startsWith('-') && !/^(-[a-zA-Z]*[mFCc]|--(message|file|author|date))$/.test(args[k - 1])
         && fs.existsSync(path.resolve(at, a)));
@@ -135,6 +170,7 @@ const isNeutral = (f) => /^(\.claude|\.vscode|\.idea)\//.test(f) || /^\.github\/
   || /(^|\/)(\.git(ignore|attributes)|\.editorconfig|robots\.txt|llms\.txt|sitemap[^/]*\.xml)$/i.test(f)
   || /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|composer\.lock|uv\.lock|poetry\.lock)$/.test(f)
   || /(^|\/)(tests?|__tests__|vendor|node_modules|dist|build)\//i.test(f)
+  || /\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)test_[^/]*\.py$|_test\.(py|go)$/i.test(f)
   || /\.(png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|mp[34]|webm|pdf|map)$/i.test(f)
   || /\.min\.(js|css)$/i.test(f);
 // Page publique probable. Les fragments, la partie privee et les pages d'erreur n'ont pas leur place dans un sitemap.
@@ -142,18 +178,26 @@ const isPage = (f) => /\.(html?|php|astro)$/i.test(f) && !isNeutral(f)
   && !/(^|\/)(_[^/]*|\.[^/]*|includes?|inc|partials?|layouts?|components?|templates?|api|ajax|actions|classes|data|js|img|assets|admin|auth|lib|src\/(?!pages\/)[^/]+|config|cron|scripts?)\//i.test(f)
   && !/(^|\/)(_|\.|[45]\d\d\.|google[0-9a-f]+\.html)[^/]*$/i.test(f)
   // Scripts PHP de traitement ou d'espace membre : pas des pages a indexer.
-  && !/(^|\/)(login|logout|register|account|profile|send|webhook|[^/]*-(callback|process|handler))\.php$/i.test(f);
+  && !/(^|\/)(login|logout|register|account|profile|send|webhook|config|functions|db|bootstrap|cron|helpers|[^/]*-(callback|process|handler))\.php$/i.test(f)
+  && !/(^|\/)src\/[^/]+\.php$/i.test(f);
 
 // Motifs de rappel pour un push : { root, base, reasons }, ou null s'il n'y a rien a controler.
 function examine({ dir, args, done }) {
   // Suppression, essai a blanc : rien n'est envoye. Push force : guard-git.js decide, le rappel reste disponible.
   if (args.some((a) => /^(--delete|--dry-run|--force|--mirror|-[a-zA-Z]*[dnf][a-zA-Z]*)$/.test(a))) return null;
-  const run = (a, at) => spawnSync(gitBin, ['-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', ...a],
-    { cwd: at, encoding: 'utf8', timeout: 8000, maxBuffer: 32 * 1024 * 1024 });
+  // Ce hook passe avant la demande de permission : la configuration d'un depot hostile ne doit rien executer
+  // (depot nu cache dans un clone, gpg.program via les signatures, hook post-index-change).
+  const safe = ['core.fsmonitor=false', 'core.quotePath=false', 'safe.bareRepository=explicit',
+    'log.showSignature=false', 'core.hooksPath=/dev/null'].flatMap((c) => ['-c', c]);
+  const run = (a, at) => spawnSync(gitBin, [...safe, ...a],
+    // GIT_NO_LAZY_FETCH : un clone partiel irait chercher les objets manquants, avec le core.sshCommand du depot.
+    { cwd: at, encoding: 'utf8', timeout: 8000, maxBuffer: 32 * 1024 * 1024, env: { ...process.env, GIT_NO_LAZY_FETCH: '1' } });
   const top = run(['rev-parse', '--show-toplevel'], dir);
   if (top.status !== 0) return null;
   const root = top.stdout.trim();
   const git = (a, at = root) => { const r = run(a, at); return r.status === 0 ? r.stdout : null; };
+  // Depuis git 2.54, un hook peut etre declare dans la config, hors de portee de core.hooksPath.
+  if (/^(local|worktree)\t/m.test(git(['config', '--includes', '--show-scope', '--name-only', '--get-regexp', '^hook\\.']) || '')) return null;
   const exists = (ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]) !== null;
 
   const moved = done.branch && exists(done.branch) ? done.branch : null;
@@ -170,13 +214,15 @@ function examine({ dir, args, done }) {
     files.set(f, { moved: prev.moved || moved, lines: prev.lines + lines });
   };
   // Lit une sortie "--raw --numstat -z" (diff ou log).
-  const read = (out) => {
+  // "net" : fichiers qui different vraiment de la base ; les autres (commit puis revert) sont ignores.
+  const read = (out, net) => {
+    const keep = (f) => !net || net.has(f);
     const t = (out || '').split('\0');
     for (let k = 0; k < t.length; k++) {
       const raw = /^\n*:\d+ \d+ \S+ \S+ (\w)/.exec(t[k]);
       const num = /^\n*(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(t[k]);
-      if (raw) see(t[++k], raw[1] !== 'M', 0);
-      else if (num) see(num[3], false, (Number(num[1]) || 0) + (Number(num[2]) || 0));
+      if (raw) { const f = t[++k]; if (keep(f)) see(f, raw[1] !== 'M', 0); }
+      else if (num && keep(num[3])) see(num[3], false, (Number(num[1]) || 0) + (Number(num[2]) || 0));
     }
   };
   const opt = ['--no-ext-diff', '--no-textconv', '--no-renames', '--raw', '--numstat', '-z'];
@@ -200,7 +246,9 @@ function examine({ dir, args, done }) {
     const heads = [src, ...(src === head ? done.merged.filter(exists) : [])];
     // Hors de main, ce qui vient de main n'est pas le travail de la branche (son README ne compte pas).
     const notMain = /^(main|master)$/.test(dst) ? [] : ['origin/main', 'origin/master'].filter(exists);
-    read(git(['log', '--no-merges', '--format=', ...opt, ...heads, '--not', base.trim(), ...notMain, '--']));
+    const diff = heads.length === 1 ? git(['diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', base.trim(), src, '--']) : null;
+    read(git(['log', '--no-merges', '--format=', ...opt, ...heads, '--not', base.trim(), ...notMain, '--']),
+      diff === null ? null : new Set(diff.split('\0')));
     // Un cherry-pick ne reprend que les commits nommes, pas leurs ancetres.
     const picked = src === head ? done.picked.filter((r) => r.includes('..') || exists(r)) : [];
     if (picked.length) read(git(['log', '--no-walk', '--format=', ...opt, ...picked, '--']));
@@ -214,14 +262,25 @@ function examine({ dir, args, done }) {
     const others = (at, spec) => (git(['ls-files', '-o', '--exclude-standard', '--full-name', '-z', ...spec], at) || '')
       .split('\0').filter(Boolean).forEach((f) => see(f, true, 0));
     if (done.untracked) others(root, []);
-    for (const [at, f] of done.add) { read(git(['diff', ...opt, '--', f], at)); others(at, ['--', f]); }
+    const byDir = new Map();
+    for (const [at, f] of done.add) byDir.set(at, [...(byDir.get(at) || []), f]);
+    for (const [at, list] of byDir) {
+      // Un seul chemin hors depot fait echouer l'appel groupe : on reprend alors fichier par fichier.
+      const all = git(['diff', ...opt, '--', ...list], at);
+      for (const group of all === null ? list.map((f) => [f]) : [list]) {
+        read(all === null ? git(['diff', ...opt, '--', ...group], at) : all);
+        others(at, ['--', ...group]);
+      }
+    }
     for (const [at, f] of done.rm) {
       (git(['ls-files', '--full-name', '-z', '--', f], at) || '').split('\0').filter(Boolean).forEach((x) => see(x, true, 0));
     }
   }
   if (!files.size) return null;
 
-  const names = (arr) => arr.slice(0, 5).join(', ') + (arr.length > 5 ? `, +${arr.length - 5}` : '');
+  // Les noms viennent du depot et finissent dans un message lu par Claude : ni espaces ni sauts de ligne.
+  const clean = (f) => f.replace(/[^\p{L}\p{N}._/\-[\]()@+$]+/gu, '_').slice(0, 80);
+  const names = (arr) => arr.slice(0, 5).map(clean).join(', ') + (arr.length > 5 ? `, +${arr.length - 5}` : '');
   const tracked = (git(['ls-files', '-z']) || '').split('\0').filter(Boolean);
   const touched = [...files.keys()];
   const reasons = {};
@@ -286,5 +345,5 @@ function main() {
   }));
 }
 
-try { main(); } catch (e) { /* jamais bloquant */ }
+try { main(); } catch (e) { if (process.env.DOCCHECK_DEBUG) process.stderr.write(String(e.stack)); /* jamais bloquant */ }
 process.exitCode = 0;
