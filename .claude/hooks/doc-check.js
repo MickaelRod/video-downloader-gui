@@ -258,7 +258,11 @@ function examine({ dir, args, done }) {
   // "git commit ... && git push" : le commit n'existe pas encore, on ajoute ce qu'il contiendra.
   if (done.commit) {
     read(git(['diff', '--cached', ...opt]));
-    if (done.all) read(git(['diff', ...opt]));
+    // Comparer l'arbre de travail lance les filtres clean/process : on s'en passe si le depot en declare un.
+    const filtered = /^(local|worktree)\t/m.test(git(['config', '--includes', '--show-scope', '--name-only', '--get-regexp',
+      '^filter\\..*\\.(clean|process)$']) || '');
+    const diffTree = (a, at) => (filtered ? '' : git(['diff', ...opt, ...a], at));
+    if (done.all) read(diffTree([]));
     const others = (at, spec) => (git(['ls-files', '-o', '--exclude-standard', '--full-name', '-z', ...spec], at) || '')
       .split('\0').filter(Boolean).forEach((f) => see(f, true, 0));
     if (done.untracked) others(root, []);
@@ -266,9 +270,9 @@ function examine({ dir, args, done }) {
     for (const [at, f] of done.add) byDir.set(at, [...(byDir.get(at) || []), f]);
     for (const [at, list] of byDir) {
       // Un seul chemin hors depot fait echouer l'appel groupe : on reprend alors fichier par fichier.
-      const all = git(['diff', ...opt, '--', ...list], at);
+      const all = diffTree(['--', ...list], at);
       for (const group of all === null ? list.map((f) => [f]) : [list]) {
-        read(all === null ? git(['diff', ...opt, '--', ...group], at) : all);
+        read(all === null ? diffTree(['--', ...group], at) : all);
         others(at, ['--', ...group]);
       }
     }
