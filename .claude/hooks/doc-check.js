@@ -225,7 +225,7 @@ function examine({ dir, args, done }) {
       else if (num && keep(num[3])) see(num[3], false, (Number(num[1]) || 0) + (Number(num[2]) || 0));
     }
   };
-  const opt = ['--no-ext-diff', '--no-textconv', '--no-renames', '--raw', '--numstat', '-z'];
+  const opt = ['--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--no-renames', '--raw', '--numstat', '-z'];
 
   const bases = [];
   for (const spec of specs) {
@@ -259,9 +259,10 @@ function examine({ dir, args, done }) {
   if (done.commit) {
     read(git(['diff', '--cached', ...opt]));
     // Comparer l'arbre de travail lance les filtres clean/process : on s'en passe si le depot en declare un.
-    const filtered = /^(local|worktree)\t/m.test(git(['config', '--includes', '--show-scope', '--name-only', '--get-regexp',
-      '^filter\\..*\\.(clean|process)$']) || '');
-    const diffTree = (a, at) => (filtered ? '' : git(['diff', ...opt, ...a], at));
+    // La detection se fait dans le dossier meme du diff : une jonction peut mener a un autre depot.
+    const filtered = (at) => /^(local|worktree)\t/m.test(git(['config', '--includes', '--show-scope', '--name-only', '--get-regexp',
+      '^(filter\\..*\\.(clean|process)|lfs\\.extension\\..*\\.clean)$'], at) || '');
+    const diffTree = (a, at = root) => (filtered(at) ? '' : git(['diff', ...opt, ...a], at));
     if (done.all) read(diffTree([]));
     const others = (at, spec) => (git(['ls-files', '-o', '--exclude-standard', '--full-name', '-z', ...spec], at) || '')
       .split('\0').filter(Boolean).forEach((f) => see(f, true, 0));
